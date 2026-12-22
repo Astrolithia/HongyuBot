@@ -6,7 +6,7 @@ import secrets
 import threading
 
 from downloads import btih
-from organize import ROOT, Plan, Review, Source, Tree, apply, build, job_file, locate, search_title
+from organize import ROOT, SUBS, Plan, Review, Source, Tree, apply, build, job_file, locate, search_title
 from tmdb import TMDB, TMDBError, Work
 
 log = logging.getLogger(__name__)
@@ -29,6 +29,8 @@ class Session:
     plan: Plan | None = None
     mode: str = ''
     posters: tuple = ()
+    key: str = ''
+    verified: list = field(default_factory=list)
 
     def preview(self, tree):
         return build(tree, locate(tree, self.file_id), self.work, self.season,
@@ -77,7 +79,7 @@ class Organizer:
                     fid = job_file(self.jobs, self.owner, token)
                     tree = Tree(self.jobs.drive)
                     src = locate(tree, fid)
-                    s = Session(message, fid, tree, src, search_title(src))
+                    s = Session(message, fid, tree, src, search_title(src), key=token)
                     if len(self.sessions) >= 8:
                         self.sessions.pop(next(iter(self.sessions)))
                     self.sessions[message] = s
@@ -156,8 +158,9 @@ class Organizer:
                 self.preview(s)
         except Exception as e:
             if action == 'execute':
-                self.sessions.pop(s.message, None)
-                self.show(s, '整理已停止。' + self.error(e) + '\n请核对网盘，部分操作可能已完成；不会自动重试。')
+                confirmed = '、'.join(s.verified) or '暂无已核实的批次'
+                self.finish(s, '整理已停止。' + self.error(e) + '\n已核实：' + confirmed +
+                            '\n未核实的操作也可能已完成。请重新预览，不会自动重试。')
             else:
                 s.policy = 'ask'
                 s.picks.clear()
@@ -184,7 +187,7 @@ class Organizer:
             rows.append([(f'{label} · {w.id}', 'work', w.kind, w.id)])
         prompt = '请选择 TMDB 作品' if rows else '未找到作品'
         rows.append([('取消', 'cancel')])
-        text = f'{prompt} · {s.query}\n来源：{s.source.item.name}\n正片 {len(s.source.videos)} 个。可回复此消息改用其他片名。'
+        text = f'{prompt} · {s.query}\n来源：{s.source.item.name}\n源目录剩余正片 {len(s.source.videos)} 个。可回复此消息改用其他片名。'
         if posters:
             text += '\n海报与按钮按相同编号对应。' if self.send_posters(s, tuple(posters)) else '\n海报加载失败，仍可按类型和年份选择。'
         self.show(s, text, rows, 'search')
@@ -221,13 +224,17 @@ class Organizer:
         rows.append([(label, 'work', kind, work_id, pos) for label, pos in
                      [('上一页', offset - 10), ('下一页', offset + 10)] if 0 <= pos < len(seasons)])
         rows.append([('重新匹配', 'search'), ('取消', 'cancel')])
-        self.show(s, f'{s.work.title} ({s.work.year}) · TMDB {work_id}\n请选择季度（正片 {len(s.source.videos)} 个）', rows)
+        self.show(s, f'{s.work.title} ({s.work.year}) · TMDB {work_id}\n请选择季度（源目录剩余正片 {len(s.source.videos)} 个）', rows)
 
     def preview(self, s):
         s.plan = p = s.preview(s.tree)
         counts = Counter(a.group for a in p.moves)
+        existing = list(s.tree.list(p.target).values())
+        videos_here = sum(f.video for f in existing)
+        subs_here = sum(not f.folder and f.name.lower().endswith(tuple(SUBS)) for f in existing)
         text = [f'{s.work.title} ({s.work.year}) · TMDB {s.work.id}', f'来源：{s.source.path}',
-                f'目标：{p.target}', f'正片 {counts["正片"]} · 字幕 {counts["字幕"]}']
+                f'目标：{p.target}', f'目标已有：正片 {videos_here} · 字幕 {subs_here}',
+                f'本次待移动：正片 {counts["正片"]} · 字幕 {counts["字幕"]}']
         videos = [a.name for a in p.moves if a.group == '正片']
         if videos:
             text.append(videos[0] + (' … ' + videos[-1] if len(videos) > 1 else ''))
@@ -253,12 +260,17 @@ class Organizer:
         for key in s.source.extras:
             src = s.source.path / key
             size = sum(i.folder for i in s.tree.list(src).values()) if key == 'CDs' else len(s.tree.list(src))
+            if key == 'CDs' and not size:
+                text.append('CDs：无待移动的专辑目录')
+                continue
             label = f'{size} 个专辑目录' if key == 'CDs' else f'{size} 个直接子项'
             dest = s.picks.get(key)
             text.append(f'{key}（{label}）→ ' + (str(dest if key == 'CDs' else dest / key) if dest else '保持原位'))
             rows.append([(f'{key} · 选择位置', 'browse', key, ROOT, 0), ('保持原位', 'pick', key, None)])
         if p.moves and not (p.conflicts and s.policy == 'ask'):
             rows.append([(f'确认执行 · {len(p.moves)} 项', 'execute')])
+        if not p.moves:
+            text.append('本次未选择任何移动操作。')
         rows.append([('重新匹配', 'search'), ('取消', 'cancel')])
         content = '\n'.join(text)
         if len(content.encode('utf-16-le')) > 7400:
@@ -285,13 +297,20 @@ class Organizer:
         what = '只移动 CDs 内的各专辑文件夹' if key == 'CDs' else f'将整个 {key} 文件夹移入所选目录'
         self.show(s, f'{what}\n当前位置：{path}\n选择后返回预览，不立即执行。', rows)
 
+    def finish(self, s, text):
+        # This button always starts a new read-only preview, never an old action.
+        self.sessions.pop(s.message, None)
+        button = {'text': '重新预览', 'callback_data': 'org:' + s.key}
+        self.telegram('editMessageText', {'chat_id': self.owner, 'message_id': s.message,
+                                          'text': text, 'reply_markup': {'inline_keyboard': [[button]]}})
+
     def execute(self, s):
         # Tokens are consumed before the first write. Never auto-resume an interrupted move.
         self.sessions.pop(s.message, None)
         self.show(s, '正在重新核对源文件、目标目录及冲突…')
         tree = Tree(self.jobs.drive)
         if s.preview(tree) != s.plan:
-            self.show(s, '文件或目标已变化，未执行。请从 /history 重新预览。')
+            self.finish(s, '文件或目标已变化，未执行。请重新预览。')
             return
 
         def progress(text):
@@ -300,6 +319,6 @@ class Organizer:
             except Exception as exc:
                 log.warning('organize progress: %s', type(exc).__name__)
 
-        total = apply(tree, s.plan, progress)
+        total = apply(tree, s.plan, progress, lambda group, n: s.verified.append(f'{group} {n} 项'))
         destinations = '\n'.join(sorted({str(a.dst) for a in s.plan.moves}))
-        self.show(s, f'✅ 115 整理完成 · 已核对 {total} 项\n{s.work.title}\n{destinations}\n尚未触发媒体库同步。')
+        self.finish(s, f'✅ 115 整理完成 · 已核对 {total} 项\n{s.work.title}\n{destinations}\n尚未触发媒体库同步。')

@@ -36,6 +36,10 @@ def check_name(name):
     return name
 
 
+class ListingChanged(Review):
+    """A paginated listing shifted while being read."""
+
+
 class Tree:
     """Short-lived listing cache. Missing leaf folders are virtual until approval."""
     def __init__(self, drive):
@@ -44,26 +48,40 @@ class Tree:
         self.ids = {ROOT: '0'}
 
     def read(self, fid):
+        # A just-completed move can invalidate the second page. Discard all
+        # partial results and retry only the list, never the preceding write.
+        for delay in (0, 1, 2):
+            if delay:
+                time.sleep(delay)
+            try:
+                return self._read_pages(fid)
+            except ListingChanged:
+                if delay == 2:
+                    raise
+
+    def _read_pages(self, fid):
         result = {}
         total = None
         while True:
             page = self.drive.call('ufile/files', envelope=True, query={
                 'cid': fid, 'offset': len(result), 'limit': 500, 'cur': 1, 'show_dir': 1})
             rows = page['data']
-            if (str(page['cid']) != fid or int(page['offset']) != len(result)
-                    or not isinstance(rows, list) or (total is not None and int(page['count']) != total)):
-                raise Review('目录列表变化，请重新预览。')
+            if str(page['cid']) != fid or not isinstance(rows, list):
+                raise Review('目录身份或列表响应异常，请重新预览。')
+            if int(page['offset']) != len(result) or (total is not None and int(page['count']) != total):
+                raise ListingChanged('分页结果持续变化，请重新预览。')
             total = int(page['count'])
             for r in rows:
                 name = check_name(r['fn'])
-                if (str(r['pid']) != fid or not str(r['fid']).isdigit() or str(r['fc']) not in ('0', '1')
-                        or name in result):
+                if str(r['pid']) != fid or not str(r['fid']).isdigit() or str(r['fc']) not in ('0', '1'):
                     raise Review('文件身份不明确，请核对目录。')
+                if name in result:
+                    raise ListingChanged('分页出现重名或重复文件，请重新预览。')
                 result[name] = File(str(r['fid']), name, str(r['fc']) == '0')
             if len(result) == total:
                 return result
             if not rows or len(result) > total:
-                raise Review('目录列表不完整，已停止。')
+                raise ListingChanged('目录列表不完整，已停止。')
 
     def folder(self, path):
         if not path.is_absolute() or '..' in path.parts or path.anchor != '/':
@@ -137,8 +155,10 @@ def locate(tree, fid):
     videos = tuple(sorted((f for f in files if f.video), key=lambda f: f.name))
     subs = tuple(f for f in files if not f.folder and Path(f.name).suffix.lower() in SUBS)
     extras = tuple(k for k in EXTRAS if any(f.folder and f.name == k for f in files))
-    if not videos and not extras:
-        raise Review('未找到可整理的正片或附属目录。不会递归整理未知子目录。')
+    # The original release folder can be empty after a successful sort. Keep
+    # it selectable so the user can inspect the target without replaying it.
+    if not item.folder and not videos:
+        raise Review('未找到可整理的正片。')
     return Source(item, path, videos, subs, extras)
 
 
@@ -252,7 +272,7 @@ def build(tree, source, work, season, numbers, edition, choices, policy='ask'):
                 target, len(unmatched), policy)
 
 
-def apply(tree, plan, notify):
+def apply(tree, plan, notify, verified=None):
     """Run exactly once after a fresh preview matches. No deletes or retry of writes."""
     if not plan.moves or (plan.conflicts and plan.policy not in ('backup', 'both')):
         raise Review('同集冲突尚未确认。')
@@ -291,4 +311,6 @@ def apply(tree, plan, notify):
         else:
             raise Review('目标文件尚未核实，请到网盘核对，不要重复操作。')
         done += len(batch)
+        if verified is not None:
+            verified(label, len(batch))
     return done

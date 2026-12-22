@@ -267,6 +267,83 @@ class TestOrganize(unittest.TestCase):
         self.assertFalse(self.d.writes)
         self.assertIn('变化', self.tg.call_args.args[1]['text'])
 
+    @patch('organize.time.sleep', return_value=None)
+    def test_post_move_pagination_restarts_read_only(self, sleep):
+        for n in range(4):
+            self.d.add('/Music/old' + str(n), True)
+        music = self.d.add('/Music', True)
+        original = self.d.call
+        offsets = []
+
+        def shifting(api, **kwargs):
+            page = original(api, **kwargs)
+            query = kwargs.get('query', {})
+            if query.get('cid') == music and self.d.writes:
+                offsets.append(query['offset'])
+                if len(offsets) == 1:
+                    page['count'] -= 2
+            return page
+
+        self.d.call = shifting
+        self.d.add(TARGET / '示例.2020.S01E01.mkv')
+        self.open()
+        self.press('跳过正片')
+        self.press('CDs ·')
+        self.press('专辑直接')
+        self.press('确认执行')
+        self.assertIn('整理完成', self.tg.call_args.args[1]['text'])
+        self.assertEqual(offsets, [0, 3, 0, 3])
+        self.assertEqual(len(self.d.writes), 1)
+        sleep.assert_called_once_with(1)
+
+    @patch('organize.time.sleep', return_value=None)
+    def test_continuous_list_churn_stops_and_allows_fresh_preview(self, sleep):
+        music = self.d.add('/Music', True)
+        for n in range(4):
+            self.d.add('/Music/old' + str(n), True)
+        original = self.d.call
+
+        def shifting(api, **kwargs):
+            page = original(api, **kwargs)
+            q = kwargs.get('query', {})
+            if q.get('cid') == music and q['offset'] and any(
+                    f.get('to_cid') == music for _, f in self.d.writes):
+                page['count'] += 2
+            return page
+
+        self.d.call = shifting
+        self.open()
+        self.press('CDs ·')
+        self.press('专辑直接')
+        self.press('SPs ·')
+        self.press('放至')
+        self.press('确认执行')
+        fields = self.tg.call_args.args[1]
+        self.assertIn('已核实：正片 1 项、字幕 1 项', fields['text'])
+        self.assertIn('已停止', fields['text'])
+        self.assertEqual(fields['reply_markup']['inline_keyboard'][0][0]['callback_data'], 'org:' + KEY)
+        self.assertEqual(sleep.call_count, 2)
+        count = len(self.d.writes)
+        self.open()
+        text = self.tg.call_args.args[1]['text']
+        self.assertIn('目标已有：正片 1 · 字幕 1', text)
+        self.assertIn('本次待移动：正片 0 · 字幕 0', text)
+        self.assertIn('无待移动的专辑目录', text)
+        self.assertNotIn('CDs · 选择位置', str(self.tg.call_args))
+        self.assertNotIn('确认执行', str(self.tg.call_args))
+        self.press('SPs ·')
+        self.press('放至')
+        self.button('确认执行 · 1 项')
+        self.assertEqual(len(self.d.writes), count)
+
+    def test_empty_download_folder_still_shows_destination(self):
+        self.d.add(TARGET / '示例.2020.S01E01.mkv')
+        self.d.rows = {i: row for i, row in self.d.rows.items() if row[0] != self.source}
+        self.open()
+        self.assertIn('目标已有：正片 1', self.tg.call_args.args[1]['text'])
+        self.assertNotIn('确认执行', str(self.tg.call_args))
+        self.assertFalse(self.d.writes)
+
     def test_move_timeout_never_replays(self):
         original = self.d.call
         def fail(api, **kwargs):
