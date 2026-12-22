@@ -44,8 +44,9 @@ POLL_SECONDS = int(os.environ.get("POLL_SECONDS", "300"))
 SETTLE_MINUTES = int(os.environ.get("SETTLE_MINUTES", "10"))
 OWNER_ID = int(os.environ.get("OWNER_ID", "0"))
 EMBY_USER = os.environ.get("EMBY_USER", "")
-APP_ID = os.environ.get("DRIVE115_APP_ID", "").strip()
-drive = Drive(DATA_DIR, APP_ID, os.getenv("DRIVE115_DIR", "/云下载")) if APP_ID else None
+drive = Drive.from_env()
+if not drive.configured:
+    drive = None
 downloads: Downloads
 # OpenList account limited to the 115 offline-download folder
 OPENLIST_URL = os.environ.get("OPENLIST_URL", "").rstrip("/")

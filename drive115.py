@@ -1,5 +1,7 @@
-"""115 Open Platform client. Run `python drive115.py` once for device authorization."""
+"""115 Open Platform client with device authorization or manual token import."""
+import argparse
 import base64
+import getpass
 import hashlib
 import json
 import os
@@ -10,6 +12,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import warnings
 
 PASSPORT = 'https://passportapi.115.com/open/'
 API = 'https://proapi.115.com/open/'
@@ -60,6 +63,27 @@ class Drive:
         self.folder = folder
         self.lock = threading.Lock()
         self.cooldown = 0
+
+    @classmethod
+    def from_env(cls):
+        return cls(os.getenv('DATA_DIR', '/data'), os.getenv('DRIVE115_APP_ID', '').strip(),
+                   os.getenv('DRIVE115_DIR', '/云下载'))
+
+    @property
+    def configured(self):
+        # Once imported, never fall back to OpenList on a transient 115 failure.
+        return bool(self.app_id) or self.path.is_file()
+
+    def import_tokens(self, access, refresh):
+        if self.app_id:
+            raise ValueError('请先将 DRIVE115_APP_ID 留空，再导入令牌。')
+        access, refresh = access.strip(), refresh.strip()
+        if not access or not refresh or access == refresh:
+            raise ValueError('请分别填写同一次授权的 Access Token 和 Refresh Token。')
+        # Probe the exact read permission the monitor needs. Never rotate an unverified pair.
+        page = request(API + 'offline/get_task_list', query={'page': 1}, token=access)
+        self._task_rows(page)
+        self._save({'access_token': access, 'refresh_token': refresh})
 
     def _save(self, data):
         if not data.get('access_token') or not data.get('refresh_token'):
@@ -151,15 +175,19 @@ class Drive:
             raise ValueError('missing 115 submission confirmation')
         return result.get('info_hash')
 
+    @staticmethod
+    def _task_rows(data):
+        if isinstance(data, dict) and str(data.get('count')) == '0':
+            return []
+        if not isinstance(data, dict) or not isinstance(data.get('tasks'), list):
+            raise ValueError('missing 115 task list')
+        return data['tasks']
+
     def tasks(self):
         page = 1
         while True:
             data = self.call('offline/get_task_list', query={'page': page})
-            if isinstance(data, dict) and str(data.get('count')) == '0':
-                return
-            if not isinstance(data, dict) or 'tasks' not in data:
-                raise ValueError('missing 115 task list')
-            yield from data['tasks'] or []
+            yield from self._task_rows(data)
             if page >= int(data.get('page_count') or 1):
                 break
             page += 1
@@ -180,12 +208,34 @@ def show_qr(value):
     print('请用 115 App 扫码并确认。')
 
 
-if __name__ == '__main__':
-    app_id = os.getenv('DRIVE115_APP_ID')
-    if not app_id:
-        raise SystemExit('请先设置 DRIVE115_APP_ID')
+def main(argv=None):
+    parser = argparse.ArgumentParser(description='115 授权（默认使用 App ID 扫码）')
+    parser.add_argument('--import-token', action='store_true', help='在终端输入独立的 115 令牌')
+    args = parser.parse_args(argv)
+    drive = Drive.from_env()
+    if args.import_token and drive.app_id:
+        parser.error('手动导入时请将 DRIVE115_APP_ID 留空。')
+    if not args.import_token and not drive.app_id:
+        parser.error('请设置 DRIVE115_APP_ID 或使用 --import-token。')
     try:
-        Drive(os.getenv('DATA_DIR', '/data'), app_id).authorize(show_qr)
+        if args.import_token:
+            print('请输入专供 HongyuBot 的同一对 115 令牌，不要复用正在挂载的令牌。')
+            with warnings.catch_warnings():
+                warnings.simplefilter('error', getpass.GetPassWarning)
+                access = getpass.getpass('Access Token: ')
+                refresh = getpass.getpass('Refresh Token: ')
+            drive.import_tokens(access, refresh)
+            print('导入完成，已验证 115 任务列表读取权限。')
+        else:
+            drive.authorize(show_qr)
+            print('115 授权完成。')
     except Rejected as exc:
         raise SystemExit(str(exc)) from None
-    print('115 授权完成。')
+    except (getpass.GetPassWarning, EOFError):
+        raise SystemExit('请在交互式终端中输入令牌。') from None
+    except (OSError, ValueError, KeyError, TypeError):
+        raise SystemExit('授权未保存，请检查网络、令牌和数据目录。') from None
+
+
+if __name__ == '__main__':
+    main()

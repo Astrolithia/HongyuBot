@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from downloads import Downloads, btih, remote_state
-from drive115 import API, PASSPORT, QR_STATUS, Drive, Rejected
+from drive115 import API, PASSPORT, QR_STATUS, Drive, Rejected, main
 
 HASH = 'ab' * 20
 OTHER = 'cd' * 20
@@ -122,6 +122,75 @@ class TestDownloads(unittest.TestCase):
         self.jobs.poll()
         self.drive.tasks.assert_not_called()
         self.tg.assert_not_called()
+
+
+class TestTokenImport(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        env = patch.dict(os.environ, DATA_DIR=tmp.name, DRIVE115_APP_ID='')
+        env.start()
+        self.addCleanup(env.stop)
+        self.client = Drive.from_env()
+
+    @patch('drive115.request', return_value={'count': 0})
+    def test_import_once_and_reopen(self, http):
+        self.assertFalse(self.client.configured)
+        with patch('drive115.getpass.getpass', side_effect=[' test-access ', 'test-refresh']), \
+                patch('sys.stdout', new_callable=io.StringIO) as out:
+            main(['--import-token'])
+        self.assertNotIn('test-access', out.getvalue())
+        self.assertNotIn('test-refresh', out.getvalue())
+        http.assert_called_once_with(API+'offline/get_task_list', query={'page': 1}, token='test-access')
+        reopened = Drive.from_env()
+        self.assertTrue(reopened.configured)
+        self.assertEqual(list(reopened.tasks()), [])
+        self.assertEqual(http.call_args.kwargs['token'], 'test-access')
+        self.assertEqual(reopened.path.stat().st_mode & 0o777, 0o600)
+
+    @patch('drive115.request')
+    def test_import_keeps_previous_file_on_error(self, http):
+        self.client._save(dict(access_token='original', refresh_token='previous'))
+        original = self.client.path.read_bytes()
+        for response in (Rejected(40140125), TimeoutError(), {}, {'tasks': 'invalid'}):
+            http.side_effect = [response]
+            http.reset_mock()
+            with self.assertRaises((Rejected, TimeoutError, ValueError)):
+                self.client.import_tokens('another', 'pair')
+            self.assertEqual(self.client.path.read_bytes(), original)
+            self.assertEqual(http.call_count, 1)
+            self.assertEqual(http.call_args.args[0], API+'offline/get_task_list')
+
+    @patch('drive115.request')
+    def test_import_rejects_bad_inputs_and_conflicting_mode(self, http):
+        for access, refresh in [('', 'b'), ('a', ' '), ('a', 'a')]:
+            with self.assertRaises(ValueError):
+                self.client.import_tokens(access, refresh)
+        with patch.dict(os.environ, DRIVE115_APP_ID='app'):
+            with self.assertRaises(ValueError):
+                Drive.from_env().import_tokens('a', 'b')
+        http.assert_not_called()
+        self.assertFalse(self.client.path.exists())
+
+    @patch('drive115.request')
+    def test_imported_token_rotation(self, http):
+        http.side_effect = [{'tasks': []}, Rejected(40140125),
+                            dict(access_token='rotated', refresh_token='second', expires_in=3600),
+                            {'tasks': []}, {'tasks': []}]
+        self.client.import_tokens('initial', 'first')
+        self.assertEqual(list(Drive.from_env().tasks()), [])
+        self.assertEqual(http.call_args_list[2].kwargs['form'], {'refresh_token': 'first'})
+        self.assertEqual(json.loads(self.client.path.read_text())['refresh_token'], 'second')
+        self.assertEqual(list(Drive.from_env().tasks()), [])
+        self.assertEqual(http.call_args.kwargs['token'], 'rotated')
+
+    @patch('drive115.getpass.getpass', side_effect=EOFError)
+    @patch('drive115.request')
+    def test_cancel_import(self, http, prompt):
+        with self.assertRaisesRegex(SystemExit, '交互式终端'), patch('sys.stdout', io.StringIO()):
+            main(['--import-token'])
+        http.assert_not_called()
+        self.assertFalse(self.client.path.exists())
 
 
 class TestDrive(unittest.TestCase):
