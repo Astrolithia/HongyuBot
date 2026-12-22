@@ -28,6 +28,7 @@ class Session:
     edition: str = ''
     plan: Plan | None = None
     mode: str = ''
+    posters: tuple = ()
 
     def preview(self, tree):
         return build(tree, locate(tree, self.file_id), self.work, self.season,
@@ -167,15 +168,47 @@ class Organizer:
         s.picks.clear()
         s.policy, s.edition = 'ask', ''
         client = TMDB.configured()
-        rows = []
+        works = []
         if s.query:
-            for kind, title in [('tv', '剧集'), ('movie', '电影')]:
-                for w in client.search(kind, s.query)[:5]:
-                    rows.append([(f'{title} · {w.title[:28]} ({w.year or "年份未知"}) · {w.id}', 'work', kind, w.id)])
+            for kind in ('tv', 'movie'):
+                works.extend(client.search(kind, s.query)[:5])
+        rows, posters = [], []
+        for index, w in enumerate(works):
+            number = '①②③④⑤⑥⑦⑧⑨⑩'[index]
+            title = w.title if len(w.title) <= 24 else w.title[:23] + '…'
+            label = f'{number} {w.category} · {title} ({w.year or "年份未知"})'
+            if w.poster_url:
+                posters.append((w.poster_url, label))
+            else:
+                label += ' · 无海报'
+            rows.append([(f'{label} · {w.id}', 'work', w.kind, w.id)])
         prompt = '请选择 TMDB 作品' if rows else '未找到作品'
         rows.append([('取消', 'cancel')])
-        self.show(s, f'{prompt} · {s.query}\n来源：{s.source.item.name}\n正片 {len(s.source.videos)} 个。可回复此消息改用其他片名。',
-                  rows, 'search')
+        text = f'{prompt} · {s.query}\n来源：{s.source.item.name}\n正片 {len(s.source.videos)} 个。可回复此消息改用其他片名。'
+        if posters:
+            text += '\n海报与按钮按相同编号对应。' if self.send_posters(s, tuple(posters)) else '\n海报加载失败，仍可按类型和年份选择。'
+        self.show(s, text, rows, 'search')
+
+    def send_posters(self, s, posters):
+        # Keep the original selection message (and its one-use callbacks) independent
+        # from the album. Telegram albums don't accept an inline keyboard.
+        if s.posters == posters:
+            return True
+        fields = {'chat_id': self.owner, 'disable_notification': True}
+        try:
+            if len(posters) == 1:
+                url, label = posters[0]
+                self.telegram('sendPhoto', {**fields, 'photo': url, 'caption': label})
+            else:
+                media = [{'type': 'photo', 'media': url} for url, _ in posters]
+                # Only the first caption is shown below a grouped album on some clients.
+                media[0]['caption'] = '海报顺序 · TMDB\n' + '\n'.join(label for _, label in posters)
+                self.telegram('sendMediaGroup', {**fields, 'media': media})
+        except Exception as exc:
+            log.warning('TMDB posters: %s', type(exc).__name__)
+            return False
+        s.posters = posters
+        return True
 
     def choose(self, s, kind, work_id, offset=0):
         s.work, seasons = TMDB.configured().details(kind, work_id)

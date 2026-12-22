@@ -116,6 +116,43 @@ class TestOrganize(unittest.TestCase):
         self.d.task_page.return_value[0][0]['info_hash'] = KEY
         self.assertEqual(job_file(self.jobs, 1, KEY), self.source)
 
+    def test_posters_match_numbered_buttons_and_keep_work_ids(self):
+        tv = Work('tv', 123, '同名', '2020', 'https://image.tmdb.org/t/p/w342/a.jpg', True)
+        other = Work('tv', 125, '同名', '2024', 'https://image.tmdb.org/t/p/w342/b.jpg')
+        self.tm.search.side_effect = lambda kind, q: [tv, SHOW, other] if kind == 'tv' else []
+        self.ui.click(6, 'org', KEY)
+        albums = [c.args[1] for c in self.tg.call_args_list if c.args[0] == 'sendMediaGroup']
+        self.assertEqual(len(albums), 1)
+        self.assertTrue(albums[0]['disable_notification'])
+        self.assertEqual(albums[0]['chat_id'], 1)
+        photos = albums[0]['media']
+        self.assertEqual([p['media'] for p in photos], [tv.poster_url, other.poster_url])
+        self.assertIn('① 动画剧集 · 同名 (2020)', photos[0]['caption'])
+        self.assertIn('③ 剧集 · 同名 (2024)', photos[0]['caption'])
+        self.assertNotIn('②', photos[0]['caption'])
+        self.button('无海报')
+        self.press('③ 剧集')
+        self.tm.details.assert_called_once_with('tv', 125)
+        self.press('重新匹配')
+        self.assertEqual(sum(c.args[0] == 'sendMediaGroup' for c in self.tg.call_args_list), 1)
+        self.assertFalse(self.d.writes)
+
+    def test_single_poster_error_keeps_selection(self):
+        movie = Work('movie', 23, '示例电影', '2021', 'https://image.tmdb.org/t/p/w342/x.jpg')
+        self.tm.search.side_effect = lambda kind, q: [movie] if kind == 'movie' else []
+        def fake(method, fields):
+            if method == 'sendPhoto':
+                raise TimeoutError()
+            return {'message_id': 7}
+        self.tg.side_effect = fake
+        self.ui.click(6, 'org', KEY)
+        photos = [c.args[1] for c in self.tg.call_args_list if c.args[0] == 'sendPhoto']
+        self.assertEqual([p['photo'] for p in photos], [movie.poster_url])
+        self.assertIn('加载失败', self.tg.call_args.args[1]['text'])
+        self.button('① 电影')
+        self.press('取消')
+        self.assertFalse(self.d.writes)
+
     def test_defaults_and_cancel(self):
         p = self.preview()
         self.assertEqual(p.target, TARGET)

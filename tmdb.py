@@ -34,13 +34,25 @@ class Work:
     id: int
     title: str
     year: str
+    poster_url: str = ''
+    animation: bool = False
+
+    @property
+    def category(self):
+        return ('动画' if self.animation else '') + ('剧集' if self.kind == 'tv' else '电影')
 
     @classmethod
     def parse(cls, kind, data):
         title, date = ('name', 'first_air_date') if kind == 'tv' else ('title', 'release_date')
         value = data.get(date) or ''
         year = value[:4] if re.fullmatch(r'[12]\d{3}-\d\d-\d\d', value) else ''
-        return cls(kind, int(data['id']), component(data.get(title) or ''), year)
+        # Search responses use genre_ids; detail responses use genres.
+        genres = data.get('genre_ids') or [g.get('id') for g in data.get('genres') or []]
+        poster = data.get('poster_path') or ''
+        url = ''
+        if isinstance(poster, str) and re.fullmatch(r'/[A-Za-z0-9_-]+[.](?:jpg|jpeg|png)', poster, re.I):
+            url = 'https://image.tmdb.org/t/p/w342' + poster
+        return cls(kind, int(data['id']), component(data.get(title) or ''), year, url, 16 in genres)
 
 
 @dataclass(frozen=True)

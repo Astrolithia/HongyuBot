@@ -46,6 +46,19 @@ class TestTMDB(unittest.TestCase):
         self.assertEqual(main(['--import-key']), 1)
         self.assertIn('交互式终端', stderr.getvalue())
 
+    def test_search_includes_poster_and_animation_without_more_requests(self):
+        self.client._get = Mock(return_value={'results': [
+            {'id': 10, 'name': '同名', 'genre_ids': [16, 35], 'poster_path': '/aB1.jpg'},
+            {'id': 11, 'name': '同名', 'genre_ids': [35], 'poster_path': None},
+            {'id': 12, 'name': '同名', 'poster_path': '//other.example.org/a.jpg'}]})
+        items = self.client.search('tv', '同名')
+        self.client._get.assert_called_once()
+        self.assertEqual(items[0].poster_url, 'https://image.tmdb.org/t/p/w342/aB1.jpg')
+        self.assertEqual(items[0].category, '动画剧集')
+        self.assertEqual(items[1].category, '剧集')
+        self.assertFalse(items[1].poster_url)
+        self.assertFalse(items[2].poster_url)
+
     def test_search_keeps_alternatives(self):
         self.client._get = Mock(return_value={'results': [
             {'id': 11, 'title': '电影', 'release_date': '1998-02-01'},
