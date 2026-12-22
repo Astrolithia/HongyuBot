@@ -1,0 +1,12 @@
+.env
+.env.*
+!.env.example
+data/
+115-token.*
+*.sqlite3*
+state.json
+offline.json
+__pycache__/
+.venv/
+.ruff_cache/
+.DS_Store

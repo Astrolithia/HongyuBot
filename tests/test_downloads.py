@@ -1,0 +1,227 @@
+import base64
+from concurrent.futures import ThreadPoolExecutor
+import io
+import json
+import os
+from urllib.parse import parse_qs
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+from downloads import Downloads, btih, remote_state
+from drive115 import API, PASSPORT, QR_STATUS, Drive, Rejected
+
+HASH = 'ab' * 20
+OTHER = 'cd' * 20
+MAGNET = 'magnet:?xt=urn:btih:' + HASH
+B32 = base64.b32encode(bytes.fromhex(HASH)).decode()
+
+
+class TestDownloads(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.directory = tmp.name
+        self.drive = Mock()
+        self.drive.folder_id.return_value = '23'
+        self.drive.tasks.return_value = []
+        self.drive.submit.return_value = HASH
+        self.tg = Mock(return_value={'message_id': 7})
+        self.jobs = Downloads(self.directory, self.drive, self.tg)
+
+    def test_identity(self):
+        for value in (MAGNET, HASH.upper(), MAGNET + '&dn=other', B32, 'magnet:?xt=urn:btih:' + B32):
+            self.assertEqual(btih(value), HASH)
+        self.assertIsNone(btih('not a hash'))
+        self.assertIsNone(btih('1' * 32))
+        self.assertEqual(remote_state({'percentDone': '100.0'}), ('done', 100))
+        self.assertEqual(remote_state({'status': -1, 'percentDone': 100})[0], 'failed')
+        self.assertEqual(remote_state({'status': 0})[0], 'queued')
+
+    def test_renamed_duplicate_after_restart(self):
+        self.drive.submit.side_effect = Rejected(10008)
+        self.jobs.submit(1, MAGNET, '中文发布名')
+        self.assertIn('已有此任务', self.jobs.listing(1))
+        self.drive.tasks.return_value = [dict(url=MAGNET + '&dn=renamed', name='Other Title',
+                                             status='2', percentDone=0)]
+        resumed = Downloads(self.directory, self.drive, self.tg)
+        resumed.poll()
+        resumed.poll()
+        self.assertIn('Other Title', resumed.listing(1, True))
+        self.assertIn('100%', resumed.listing(1, True))
+        self.assertNotIn('Other Title', resumed.listing(1))
+        sent = [c.args[1]['text'] for c in self.tg.call_args_list if c.args[0] == 'sendMessage']
+        self.assertEqual(sum('下载完成' in text for text in sent), 1)
+        self.drive.submit.assert_called_once_with(MAGNET, '23')
+
+    def test_dedupe_and_progress(self):
+        urls = [MAGNET, MAGNET + '&dn=second', 'magnet:?xt=urn:btih:' + B32]
+        with ThreadPoolExecutor(3) as pool:
+            list(pool.map(lambda url: self.jobs.submit(1, url, 'series'), urls))
+        self.assertEqual(self.drive.submit.call_count, 1)
+        self.drive.tasks.return_value = [dict(info_hash=HASH.upper(), percentDone='68.5', status=1)]
+        self.jobs.poll()
+        self.assertIn('68.5%', self.jobs.listing(1))
+        self.assertEqual(self.tg.call_args.args[0], 'editMessageText')
+        self.assertEqual(self.tg.call_args.args[1]['message_id'], 7)
+        self.tg.reset_mock()
+        self.jobs.poll()
+        self.tg.assert_not_called()
+        self.assertNotIn('series', self.jobs.listing(2, True))
+
+    def test_submission_timeout_does_not_retry(self):
+        self.drive.submit.side_effect = TimeoutError()
+        self.jobs.submit(1, MAGNET, 'title')
+        self.assertIn('待确认', self.jobs.listing(1))
+        self.jobs.poll()
+        self.jobs.submit(1, MAGNET, 'title')
+        self.drive.submit.assert_called_once()
+        self.drive.tasks.return_value = [dict(info_hash=HASH, status=2)]
+        self.jobs.poll()
+        self.assertIn('已完成', self.jobs.listing(1, True))
+
+    def test_existing_remote_job_never_submitted_again(self):
+        self.drive.tasks.return_value = [dict(url=MAGNET, info_hash=OTHER, status=1, percentDone=42)]
+        self.jobs.submit(1, MAGNET, 'same')
+        self.drive.submit.assert_not_called()
+        self.assertIn('42%', self.jobs.listing(1))
+
+    def test_no_filename_match_or_replay(self):
+        self.drive.submit.return_value = OTHER
+        self.jobs.submit(1, MAGNET, 'title')
+        self.drive.tasks.return_value = [dict(name='title', status=2)]
+        self.jobs.poll()
+        self.assertNotIn('已完成', self.jobs.listing(1, True))
+        self.drive.tasks.return_value = [dict(info_hash=OTHER, status=2)]
+        self.jobs.poll()
+        self.assertIn('已完成', self.jobs.listing(1, True))
+        self.assertIsNone(self.jobs.poll())
+
+    def test_notification_recovered_without_new_submission(self):
+        self.jobs.submit(1, MAGNET, 'title')
+        self.drive.tasks.return_value = [dict(info_hash=HASH, status=2)]
+        self.tg.side_effect = [True, TimeoutError()]
+        self.jobs.poll()
+        self.tg.reset_mock(side_effect=True)
+        self.jobs.poll()
+        self.jobs.poll()
+        self.tg.assert_called_once()
+        self.assertIn('下载完成', self.tg.call_args.args[1]['text'])
+        self.drive.submit.assert_called_once()
+
+    def test_legacy_idempotent(self):
+        records = {'old-id': dict(chat_id=1, name='old <title>', added=50, watch=True)}
+        self.jobs.legacy(records)
+        self.jobs.legacy(records)
+        self.assertIn('等待文件确认', self.jobs.listing(1))
+        self.assertEqual(self.jobs.listing(1).count('&lt;title&gt;'), 1)
+        self.jobs.legacy_end('old-id', 'done')
+        self.jobs.legacy(records)
+        self.assertNotIn('old', self.jobs.listing(1))
+        self.assertIn('已完成', self.jobs.listing(1, True))
+        self.jobs.poll()
+        self.drive.tasks.assert_not_called()
+        self.tg.assert_not_called()
+
+
+class TestDrive(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.client = Drive(tmp.name, 'example')
+        self.tokens = dict(access_token='initial', refresh_token='first', expires_in=7200)
+        self.client._save(self.tokens)
+
+    @patch('drive115.time.sleep')
+    @patch('drive115.request')
+    def test_device_authorization(self, http, sleep):
+        http.side_effect = [dict(qrcode='image', uid='u', time=1, sign='s'), {'status': 1},
+                            {'status': 2}, self.tokens]
+        show = Mock()
+        self.client.authorize(show)
+        show.assert_called_once_with('image')
+        self.assertEqual([c.args[0] for c in http.call_args_list],
+                         [PASSPORT+'authDeviceCode', QR_STATUS, QR_STATUS, PASSPORT+'deviceCodeToToken'])
+        self.assertEqual(http.call_args_list[0].kwargs['form']['client_id'], 'example')
+        self.assertEqual(http.call_args.kwargs['form']['uid'], 'u')
+        self.assertEqual(json.loads(self.client.path.read_text())['app_id'], 'example')
+
+    @patch('drive115.request')
+    def test_refresh_rotation(self, http):
+        rotated = dict(access_token='second', refresh_token='new', expires_in=3600)
+        http.side_effect = [Rejected(40140125), rotated, {'tasks': []}]
+        self.assertEqual(list(self.client.tasks()), [])
+        self.assertEqual(http.call_args_list[1].args[0], PASSPORT + 'refreshToken')
+        self.assertEqual(http.call_args.kwargs['token'], 'second')
+        self.assertEqual(json.loads(self.client.path.read_text())['refresh_token'], 'new')
+
+    @patch('drive115.request')
+    def test_concurrent_expiration(self, http):
+        self.client._save(dict(self.tokens, expires_in=10))
+        http.side_effect = [self.tokens, {'tasks': []}, {'tasks': []}]
+        with ThreadPoolExecutor(2) as pool:
+            list(pool.map(lambda _: list(self.client.tasks()), range(2)))
+        self.assertEqual(sum(c.args[0] == PASSPORT+'refreshToken' for c in http.call_args_list), 1)
+
+    @patch('drive115.request')
+    def test_pagination_quota_and_nested_duplicate(self, http):
+        http.side_effect = [dict(page_count=2, tasks=[1]), dict(page_count=2, tasks=[2]),
+                            {'file_id': '77'}, [{'state': False, 'code': 10008}],
+                            {'rt_space_info': {k: {'size_format': str(v)} for k, v in
+                                               [('all_use', 1), ('all_total', 3), ('all_remain', 2)]}},
+                            {'used': 4, 'count': 8}]
+        self.assertEqual(list(self.client.tasks()), [1, 2])
+        self.assertEqual(http.call_args.kwargs['query'], {'page': 2})
+        with self.assertRaisesRegex(Rejected, '10008'):
+            self.client.submit(MAGNET, self.client.folder_id())
+        self.assertEqual(http.call_args.args[0], API + 'offline/add_task_urls')
+        self.assertEqual(http.call_args.kwargs['form'], {'wp_path_id': '77', 'urls': MAGNET})
+        self.assertIn('4 / 8', self.client.usage())
+
+    @patch('drive115.urllib.request.urlopen')
+    def test_http_contract(self, http):
+        def response(data):
+            body = io.BytesIO(json.dumps({'state': True, 'code': 0, 'data': data}).encode())
+            body.status = 200
+            return body
+        http.side_effect = [response({'count': 0}), response({'file_id': '77'}),
+                            response([{'state': True, 'code': 0, 'info_hash': HASH}]),
+                            response({'tasks': [{'info_hash': HASH, 'status': 2, 'name': 'renamed'}]})]
+        tg = Mock(return_value={'message_id': 27})
+        jobs = Downloads(self.client.path.parent, self.client, tg)
+        jobs.submit(1, MAGNET, 'title')
+        jobs.poll()
+        reqs = [call.args[0] for call in http.call_args_list]
+        self.assertEqual([req.get_method() for req in reqs], ['GET', 'GET', 'POST', 'GET'])
+        self.assertEqual(reqs[2].get_header('Authorization'), 'Bearer initial')
+        self.assertEqual(parse_qs(reqs[2].data.decode()), {'urls': [MAGNET], 'wp_path_id': ['77']})
+        self.assertIn('renamed', jobs.listing(1, True))
+        self.assertIn('下载完成', tg.call_args.args[1]['text'])
+
+    @patch('drive115.request')
+    def test_no_loop_on_rate_limit(self, http):
+        http.side_effect = Rejected(40140117)
+        for _ in range(2):
+            with self.assertRaises(Rejected):
+                self.client.folder_id()
+        http.assert_called_once()
+
+
+class TestCommands(unittest.TestCase):
+    def test_dispatch(self):
+        with patch.dict(os.environ, dict(TG_TOKEN='test', TG_CHAT_ID='1', EMBY_URL='https://example.invalid',
+                                         EMBY_API_KEY='test', OWNER_ID='1', DRIVE115_APP_ID='example')):
+            import app
+        with patch.object(app, 'downloads', create=True) as jobs, patch.object(app, 'say') as say, \
+                patch.object(app, '_FEEDBACK'), patch.object(app, 'drive') as drive:
+            drive.usage.return_value = 'quota'
+            jobs.submit.return_value = None
+            for cmd in ('/dl', '/history', '/115', MAGNET):
+                app.on_update({'message': {'chat': {'id': 1}, 'text': cmd}})
+            app.on_update({'callback_query': {'message': {'chat': {'id': 1}},
+                                              'id': 'button', 'data': 'dl:' + HASH}})
+            self.assertEqual(jobs.submit.call_count, 2)
+            self.assertEqual(jobs.listing.call_count, 2)
+            jobs.listing.assert_called_with(1, history=True)
+            say.assert_called_with(1, 'quota')
+            drive.usage.assert_called_once()
