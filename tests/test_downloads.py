@@ -30,6 +30,62 @@ class TestDownloads(unittest.TestCase):
         self.tg = Mock(return_value={'message_id': 7})
         self.jobs = Downloads(self.directory, self.drive, self.tg)
 
+    def test_instant_completion_edits_one_card(self):
+        self.jobs.submit(1, MAGNET, 'title')
+        self.drive.tasks.return_value = [dict(info_hash=HASH, status=2)]
+        self.jobs.poll()
+        self.jobs.poll()
+        calls = self.tg.call_args_list
+        self.assertEqual([c.args[0] for c in calls],
+                         ['sendMessage'] + ['editMessageText'] * 4 + ['sendMessage'])
+        self.assertTrue(all(c.args[1]['message_id'] == 7 for c in calls[1:-1]))
+        texts = [c.args[1]['text'] for c in calls]
+        for text, stage in zip(texts, ['正在核对', '正在确认保存目录', '正在提交', '已提交', '100%', '下载完成']):
+            self.assertIn(stage, text)
+        for confirmed in ('已收到', '已完成查重', '已确认保存目录', '已接收任务'):
+            self.assertIn(confirmed, texts[-2])
+        self.assertNotIn('排队', texts[-2])
+        self.assertNotIn('已开始下载', texts[-2])
+        self.assertTrue(all('%' not in t for t in texts[:4]))
+
+    def test_queue_and_progress_survive_restart(self):
+        self.jobs.submit(1, MAGNET, 'title')
+        self.drive.tasks.return_value = [dict(info_hash=HASH, status=0)]
+        self.jobs.poll()
+        self.assertIn('等待分配资源', self.tg.call_args.args[1]['text'])
+        resumed = Downloads(self.directory, self.drive, self.tg)
+        for progress in (12, 54.5, 100):
+            self.tg.reset_mock()
+            self.drive.tasks.return_value = [dict(info_hash=HASH, status=1, percentDone=progress)]
+            resumed.poll()
+            resumed.poll()
+            edits = [c.args[1] for c in self.tg.call_args_list if c.args[0] == 'editMessageText']
+            self.assertEqual(len(edits), 1)
+            self.assertEqual(edits[0]['message_id'], 7)
+            self.assertIn(f'{progress}%', edits[0]['text'])
+            self.assertIn('已排队', edits[0]['text'])
+            self.assertIn('已确认保存目录', edits[0]['text'])
+        self.assertIn('已开始下载', edits[0]['text'])
+        self.drive.submit.assert_called_once()
+
+    def test_failed_folder_check_does_not_claim_submission(self):
+        self.drive.folder_id.side_effect = TimeoutError()
+        self.jobs.submit(1, MAGNET, 'title')
+        card = self.tg.call_args.args[1]['text']
+        self.assertIn('目录确认失败，未提交', card)
+        self.assertNotIn('已确认保存目录', card)
+        self.drive.submit.assert_not_called()
+
+    def test_preexisting_task_skips_submission_stages(self):
+        self.drive.tasks.return_value = [dict(info_hash=HASH, status=1, percentDone=8)]
+        self.jobs.submit(1, MAGNET, 'title')
+        text = self.tg.call_args.args[1]['text']
+        self.assertIn('已找到 115 原任务', text)
+        self.assertNotIn('已确认保存目录', text)
+        self.assertIn('8%', text)
+        self.drive.folder_id.assert_not_called()
+        self.drive.submit.assert_not_called()
+
     def test_large_history_is_scanned_incrementally(self):
         pages = []
 

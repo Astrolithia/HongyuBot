@@ -17,7 +17,8 @@ from drive115 import Rejected
 log = logging.getLogger(__name__)
 FINISHED = ('done', 'failed', 'unknown')
 LABEL = {
-    'checking': '正在核对 115 任务', 'pending': '已提交，等待 115 返回进度',
+    'checking': '正在核对 115 是否已有任务', 'locating': '正在确认保存目录',
+    'submitting': '正在提交到 115', 'pending': '已提交，等待 115 返回进度',
     'uncertain': '提交结果待确认，正在核对，请勿重复发送',
     'duplicate': '115 已有此任务，正在核对进度', 'running': '下载中', 'queued': '等待分配资源',
     'missing': '115 列表中暂未找到，请到云下载核对',
@@ -50,13 +51,48 @@ def remote_state(task):
     return ('queued' if status == '0' else 'running'), pct
 
 
-def describe(row):
+def status_label(row):
     label = LABEL[row['state']]
     if row['progress'] is not None:
         label += f" · {row['progress']:g}%"
     if row['detail']:
         label += ' · ' + row['detail']
-    return f"{label}\n{row['name'][:180]}"
+    return label
+
+
+def describe(row):
+    return f"{status_label(row)}\n{row['name'][:180]}"
+
+
+def progress_card(row):
+    """Keep a short trail of confirmed stages, even when 115 finishes on the first poll."""
+    state = row['state']
+    seen = set(row['stages'].split())
+    lines = [row['name'][:180], '', '✓ 已收到下载请求']
+    if 'locating' in seen:
+        lines.append('✓ 已完成查重')
+    if 'submitting' in seen:
+        lines.append('✓ 已确认保存目录')
+    if 'existing' in seen:
+        lines.append('✓ 已找到 115 原任务，未重复提交')
+    elif 'duplicate' in seen and state != 'duplicate':
+        lines.append('✓ 115 已有此任务，未重复添加')
+    elif 'pending' in seen and state != 'pending':
+        lines.append('✓ 115 已接收任务')
+    elif 'uncertain' in seen and state in ('queued', 'running', 'done'):
+        lines.append('✓ 已在 115 找到任务')
+    if 'queued' in seen and state in ('running', 'done'):
+        lines.append('✓ 已排队')
+    if 'running' in seen and state == 'done':
+        lines.append('✓ 已开始下载')
+    current = status_label(row)
+    if state == 'done':
+        current = '✅ 下载完成 · 100%'
+    elif state == 'running':
+        current = '⬇️ ' + current
+    elif state not in FINISHED:
+        current = '⏳ ' + current
+    return '\n'.join([*lines, current])
 
 
 class Downloads:
@@ -70,8 +106,11 @@ class Downloads:
         self.run_sql('''CREATE TABLE IF NOT EXISTS jobs (
             key TEXT PRIMARY KEY, name TEXT NOT NULL, chat INTEGER NOT NULL,
             added REAL NOT NULL, state TEXT NOT NULL, progress REAL, detail TEXT DEFAULT '',
-            message INTEGER, rendered TEXT, notified INTEGER NOT NULL DEFAULT 0, remote_hash TEXT
+            message INTEGER, rendered TEXT, notified INTEGER NOT NULL DEFAULT 0, remote_hash TEXT,
+            stages TEXT NOT NULL DEFAULT ''
         )''')
+        if 'stages' not in {col['name'] for col in self.run_sql('PRAGMA table_info(jobs)')}:
+            self.run_sql("ALTER TABLE jobs ADD COLUMN stages TEXT NOT NULL DEFAULT ''")
 
     def run_sql(self, sql, args=()):
         with closing(sqlite3.connect(self.path)) as db, db:
@@ -128,13 +167,21 @@ class Downloads:
             self.history_page = page + 1 if page < pages else 2
         return found
 
-    def _record(self, key, task):
+    def _record(self, key, task, *, existing=False):
         state, pct = remote_state(task)
-        self.run_sql('''UPDATE jobs SET name=coalesce(nullif(?, ''),name),state=?,progress=?,detail=''
-            WHERE key=?''', (task.get('name'), state, pct, key))
+        self._mark(key, state, name=task.get('name'), progress=pct, existing=existing)
 
-    def _mark(self, key, state, detail=''):
-        self.run_sql('UPDATE jobs SET state=?,detail=? WHERE key=?', (state, detail, key))
+    def _mark(self, key, state, detail='', *, name=None, progress=None, existing=False, remote_hash=None):
+        # Keep each stage only once. Repeated polls update the percentage, not the trail.
+        row, = self.run_sql('SELECT stages FROM jobs WHERE key=?', (key,))
+        stages = row['stages'].split()
+        if existing:
+            stages.append('existing')
+        if state not in stages:
+            stages.append(state)
+        self.run_sql('''UPDATE jobs SET name=coalesce(nullif(?, ''),name), state=?, progress=?,
+            detail=?, stages=?, remote_hash=coalesce(?,remote_hash) WHERE key=?''',
+            (name, state, progress, detail, ' '.join(stages), remote_hash, key))
 
     def submit(self, chat, url, name):
         key = btih(url)
@@ -151,11 +198,14 @@ class Downloads:
             try:
                 remote = self._find({key}).get(key)
                 if remote:
-                    self._record(key, remote)
+                    self._record(key, remote, existing=True)
                 else:
+                    self._mark(key, 'locating')
+                    self._render(key)
                     folder = self.drive.folder_id()
                     # Persist before the write. Neither a timeout nor a restart replays it.
-                    self._mark(key, 'uncertain')
+                    self._mark(key, 'submitting')
+                    self._render(key)
                     try:
                         remote_hash = self.drive.submit(url, folder)
                     except Rejected as exc:
@@ -163,20 +213,24 @@ class Downloads:
                             raise
                         self._mark(key, 'duplicate')
                     else:
-                        self.run_sql("UPDATE jobs SET state='pending',remote_hash=? WHERE key=?",
-                                     (btih(remote_hash), key))
+                        self._mark(key, 'pending', remote_hash=btih(remote_hash))
             except Rejected as exc:
                 self._mark(key, 'failed', str(exc))
             except Exception as exc:
                 log.warning('115 submit: %s', type(exc).__name__)
-                self.run_sql("UPDATE jobs SET state='failed', detail='查询失败，未提交' "
-                             "WHERE key=? AND state='checking'", (key,))
+                row, = self.run_sql('SELECT state FROM jobs WHERE key=?', (key,))
+                if row['state'] == 'submitting':
+                    self._mark(key, 'uncertain')
+                elif row['state'] == 'locating':
+                    self._mark(key, 'failed', '目录确认失败，未提交')
+                elif row['state'] == 'checking':
+                    self._mark(key, 'failed', '查重失败，未提交')
             self._render(key)
             self.wake.set()
 
     def _render(self, key):
         row, = self.run_sql('SELECT * FROM jobs WHERE key=?', (key,))
-        text = describe(row)
+        text = progress_card(row)
         fields = {'chat_id': row['chat'], 'text': text}
         try:
             if row['rendered'] != text:
@@ -220,8 +274,10 @@ class Downloads:
                 youngest = min(youngest, age)
                 if key in found:
                     self._record(key, found[key])
-                elif row['state'] == 'checking':
+                elif row['state'] in ('checking', 'locating'):
                     self._mark(key, 'failed', '上次查询中断，未提交')
+                elif row['state'] == 'submitting':
+                    self._mark(key, 'uncertain')
                 elif age > 7 * 86400:
                     self._mark(key, 'unknown', '请到 115 核对')
                 elif age > 120:
