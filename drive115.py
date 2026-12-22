@@ -32,7 +32,7 @@ class Rejected(Exception):
         super().__init__(reason)
 
 
-def request(url, *, query=None, form=None, token=None, transport=None):
+def request(url, *, query=None, form=None, token=None, transport=None, envelope=False):
     if query:
         url += '?' + urllib.parse.urlencode(query)
     headers = {'User-Agent': 'HongyuBot/1.0'}
@@ -56,7 +56,7 @@ def request(url, *, query=None, form=None, token=None, transport=None):
         raise Rejected(code if code != '0' else status)
     if 'data' not in result and not result.get('state'):
         raise ValueError('missing 115 response data')
-    return result.get('data')
+    return result if envelope else result.get('data')
 
 
 def _standalone_request(url, body, headers, read):

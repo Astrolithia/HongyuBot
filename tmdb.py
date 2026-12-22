@@ -109,6 +109,21 @@ class TMDB:
         data = self._get('search/' + kind, language='zh-CN', query=query.strip())
         return [Work.parse(kind, item) for item in data['results']]
 
+    def details(self, kind, work_id):
+        if kind not in ('tv', 'movie') or not isinstance(work_id, int) or work_id < 1:
+            raise TMDBError('请确认作品类型和 TMDB ID。')
+        data = self._get(f'{kind}/{work_id}', language='zh-CN')
+        work = Work.parse(kind, data)
+        if work.id != work_id or not work.year:
+            raise TMDBError('作品或年份不明确，暂不生成文件名。')
+        return work, data.get('seasons', [])
+
+    def episodes(self, work, season):
+        detail = self._get(f'tv/{work.id}/season/{season}', language='zh-CN')
+        if detail.get('season_number') != season:
+            raise TMDBError('季度不符，请手动确认。')
+        return {ep['episode_number'] for ep in detail['episodes']}
+
     def preview(self, kind, work_id, files, *, season=None, edition='', existing=()):
         if kind not in ('tv', 'movie') or not isinstance(work_id, int) or work_id < 1:
             raise TMDBError('请确认作品类型和 TMDB ID。')
@@ -116,16 +131,8 @@ class TMDB:
             raise TMDBError('剧集需指定季度，版本字段只用于电影。')
         if kind == 'movie' and (season is not None or len(files) != 1):
             raise TMDBError('每次预览一部电影，无需指定季度。')
-        endpoint = f'{kind}/{work_id}'
-        work = Work.parse(kind, self._get(endpoint, language='zh-CN'))
-        if work.id != work_id or not work.year:
-            raise TMDBError('作品或年份不明确，暂不生成文件名。')
-        numbers = set()
-        if kind == 'tv':
-            detail = self._get(f'{endpoint}/season/{season}', language='zh-CN')
-            if detail.get('season_number') != season:
-                raise TMDBError('季度不符，请手动确认。')
-            numbers = {ep['episode_number'] for ep in detail['episodes']}
+        work, _ = self.details(kind, work_id)
+        numbers = self.episodes(work, season) if kind == 'tv' else set()
         return work, plan_names(work, files, season, numbers, edition, existing)
 
 

@@ -96,7 +96,8 @@ def progress_card(row):
 
 
 class Downloads:
-    def __init__(self, directory, drive, telegram):
+    def __init__(self, directory, drive, telegram, organize=False):
+        self.organize = organize
         self.path = Path(directory) / 'downloads.sqlite3'
         self.drive = drive
         self.telegram = telegram
@@ -109,7 +110,10 @@ class Downloads:
             message INTEGER, rendered TEXT, notified INTEGER NOT NULL DEFAULT 0, remote_hash TEXT,
             stages TEXT NOT NULL DEFAULT ''
         )''')
-        if 'stages' not in {col['name'] for col in self.run_sql('PRAGMA table_info(jobs)')}:
+        columns = {col['name'] for col in self.run_sql('PRAGMA table_info(jobs)')}
+        if 'file_id' not in columns:
+            self.run_sql('ALTER TABLE jobs ADD COLUMN file_id TEXT')
+        if 'stages' not in columns:
             self.run_sql("ALTER TABLE jobs ADD COLUMN stages TEXT NOT NULL DEFAULT ''")
 
     def run_sql(self, sql, args=()):
@@ -169,9 +173,11 @@ class Downloads:
 
     def _record(self, key, task, *, existing=False):
         state, pct = remote_state(task)
-        self._mark(key, state, name=task.get('name'), progress=pct, existing=existing)
+        fid = str(task.get('file_id') or '')
+        self._mark(key, state, name=task.get('name'), progress=pct, existing=existing,
+                   file_id=fid if state == 'done' and fid.isdecimal() else None)
 
-    def _mark(self, key, state, detail='', *, name=None, progress=None, existing=False, remote_hash=None):
+    def _mark(self, key, state, detail='', *, name=None, progress=None, existing=False, remote_hash=None, file_id=None):
         # Keep each stage only once. Repeated polls update the percentage, not the trail.
         row, = self.run_sql('SELECT stages FROM jobs WHERE key=?', (key,))
         stages = row['stages'].split()
@@ -180,8 +186,8 @@ class Downloads:
         if state not in stages:
             stages.append(state)
         self.run_sql('''UPDATE jobs SET name=coalesce(nullif(?, ''),name), state=?, progress=?,
-            detail=?, stages=?, remote_hash=coalesce(?,remote_hash) WHERE key=?''',
-            (name, state, progress, detail, ' '.join(stages), remote_hash, key))
+            detail=?, stages=?, remote_hash=coalesce(?,remote_hash), file_id=coalesce(?,file_id) WHERE key=?''',
+            (name, state, progress, detail, ' '.join(stages), remote_hash, file_id, key))
 
     def submit(self, chat, url, name):
         key = btih(url)
@@ -249,8 +255,11 @@ class Downloads:
             if row['state'] in FINISHED and not row['notified']:
                 # Telegram edits do not generate a notification.
                 if row['state'] == 'done' and row['message']:
-                    self.telegram('sendMessage', {'chat_id': row['chat'],
-                                                  'text': '✅ 115 下载完成：' + row['name'][:180]})
+                    notice = {'chat_id': row['chat'], 'text': '✅ 115 下载完成：' + row['name'][:180]}
+                    if self.organize:
+                        notice['reply_markup'] = {'inline_keyboard': [[
+                            {'text': '整理文件', 'callback_data': 'org:' + key}]]}
+                    self.telegram('sendMessage', notice)
                 self.run_sql('UPDATE jobs SET notified=1 WHERE key=?', (key,))
         except Exception as exc:
             log.warning('115 notification: %s', type(exc).__name__)

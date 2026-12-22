@@ -33,6 +33,8 @@ from html import escape
 
 from downloads import Downloads, btih
 from drive115 import Drive, Rejected
+from organizer_ui import Organizer
+from tmdb import credential_path
 
 TG_TOKEN = os.environ["TG_TOKEN"]
 TG_CHAT_ID = os.environ["TG_CHAT_ID"]
@@ -45,6 +47,7 @@ SETTLE_MINUTES = int(os.environ.get("SETTLE_MINUTES", "10"))
 OWNER_ID = int(os.environ.get("OWNER_ID", "0"))
 EMBY_USER = os.environ.get("EMBY_USER", "")
 downloads: Downloads
+organizer: Organizer | None = None
 # OpenList account limited to the 115 offline-download folder
 OPENLIST_URL = os.environ.get("OPENLIST_URL", "").rstrip("/")
 OPENLIST_CONNECT_IP = os.environ.get("OPENLIST_CONNECT_IP") or None
@@ -905,7 +908,10 @@ def on_update(u: dict) -> None:
         _FEEDBACK.submit(telegram, "answerCallbackQuery", {"callback_query_id": cq["id"]})
         chat_id = cq["message"]["chat"]["id"]
         action, _, arg = cq["data"].partition(":")
-        if action == "rand":
+        if action in ('org', 'sort'):
+            if organizer and chat_id == OWNER_ID == cq.get('from', {}).get('id'):
+                organizer.click(cq['message']['message_id'], action, arg)
+        elif action == "rand":
             cmd_random(chat_id, arg)
         elif action == "dl":
             cmd_offline(chat_id, [f"magnet:?xt=urn:btih:{arg}"])
@@ -921,6 +927,8 @@ def on_update(u: dict) -> None:
     msg = u["message"]
     chat_id, text = msg["chat"]["id"], (msg.get("text") or msg.get("caption") or "").strip()
     _FEEDBACK.submit(telegram, "sendChatAction", {"chat_id": chat_id, "action": "typing"})
+    if organizer and chat_id == OWNER_ID and text and organizer.reply(msg, text):
+        return
     doc = msg.get("document") or {}
     if doc.get("file_name", "").lower().endswith(".torrent"):
         cmd_offline(chat_id, [torrent_to_magnet(tg_file(doc["file_id"]))])
@@ -940,7 +948,8 @@ def on_update(u: dict) -> None:
                 prefix = escape(str(exc)) + "，以下为上次状态。\n"
             except Exception:
                 prefix = "115 查询失败，以下为上次状态。\n"
-        say(chat_id, prefix + downloads.listing(chat_id, history=cmd == "/history"))
+        buttons = organizer.history() if organizer and chat_id == OWNER_ID and cmd == '/history' else None
+        say(chat_id, prefix + downloads.listing(chat_id, history=cmd == "/history"), buttons)
     elif cmd == "/115":
         if not drive:
             say(chat_id, "请先配置 115 独立授权。")
@@ -1079,9 +1088,11 @@ def poll(state: dict) -> None:
 
 
 def main() -> None:
-    global downloads
+    global downloads, organizer
     os.makedirs(DATA_DIR, exist_ok=True)
-    downloads = Downloads(DATA_DIR, drive, telegram)
+    enable_sort = bool(drive and OWNER_ID and credential_path().is_file())
+    downloads = Downloads(DATA_DIR, drive, telegram, organize=enable_sort)
+    organizer = Organizer(downloads, OWNER_ID, telegram) if enable_sort else None
     downloads.legacy(load_offline())
     state = load_state()
     if state is None:
