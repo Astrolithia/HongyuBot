@@ -45,6 +45,19 @@ docker compose run --rm hongyubot python drive115.py
 
 授权成功后执行 `docker compose up -d`。两种方式都使用 `data/115-token.json` 保存并自动更新令牌。不要把 `.env` 或 `data/` 发布到仓库。
 
+### TMDB 作品识别与命名预览（可选）
+
+在终端隐藏输入自己的 TMDB v3 API Key 或 API Read Access Token。只读验证通过后才保存至 `data/tmdb.key`，不需要放入命令行、环境变量或仓库。
+
+```sh
+docker compose run --rm --no-deps hongyubot python tmdb.py --import-key
+docker compose run --rm --no-deps hongyubot python tmdb.py --type tv --search '剧名'
+```
+
+从候选中确认作品 ID 后，用 `--type tv --preview 作品ID --season 1 '剧名.S01E01.mkv'` 或 `--type movie --preview 作品ID '电影.mp4'` 替换查询参数；电影可在文件名前加 `--edition 加长版`。剧集使用整部作品的首播年份并核对指定季度集号。这些命令只预览输入的文件名，不读取或整理网盘，不会触发 Emby 扫描。
+
+This product uses the TMDB API but is not endorsed or certified by TMDB.
+
 ## 使用
 
 - `/ag 关键词`、`/nyaa 关键词`：搜索并选择下载，也可以直接发送磁力链接或 `.torrent` 文件。

@@ -3,6 +3,7 @@
 !.env.example
 data/
 115-token.*
+tmdb.key
 *.sqlite3*
 state.json
 offline.json
