@@ -165,6 +165,22 @@ class TestOrganize(unittest.TestCase):
         self.ui.click(7, 'sort', token)
         self.assertEqual(self.d.writes, [])
 
+    def test_only_confirmed_video_plan_submits_and_edits_same_card(self):
+        self.ui.library = lib = Mock()
+        self.open()
+        lib.submit.assert_not_called()
+        token = self.button('确认执行')
+        self.ui.click(7, 'sort', token)
+        self.ui.click(7, 'sort', token)
+        lib.submit.assert_called_once()
+        plan, work, callback = lib.submit.call_args.args
+        self.assertEqual(work, SHOW)
+        self.assertEqual([a.group for a in plan.moves], ['正片', '字幕'])
+        callback('已核实', 'https://example.org/item')
+        method, msg = self.tg.call_args.args
+        self.assertEqual((method, msg['message_id']), ('editMessageText', 7))
+        self.assertEqual(msg['reply_markup']['inline_keyboard'][0][0]['url'], 'https://example.org/item')
+
     def test_confirmation_moves_albums_not_container(self):
         self.open()
         self.press('CDs ·')
@@ -217,6 +233,8 @@ class TestOrganize(unittest.TestCase):
         self.assertEqual(tree.list(Path('/云下载/旧版/Anime/示例.2020/S01'))['示例.2020.S01E01.mkv'].id, old)
 
     def test_changed_source_or_target_blocks_before_writes(self):
+        self.ui.library = Mock()
+        self.addCleanup(self.ui.library.submit.assert_not_called)
         self.open()
         self.d.add(TARGET / '示例.2020.S01E01.mkv')
         self.press('确认执行')
@@ -246,6 +264,8 @@ class TestOrganize(unittest.TestCase):
         self.assertEqual(Tree(self.d).list(Path('/Film/示例电影 (2024)'))[plan.moves[0].name].id, fid)
 
     def test_skip_conflicting_episodes_and_pick_only_cds(self):
+        self.ui.library = Mock()
+        self.addCleanup(self.ui.library.submit.assert_not_called)
         self.d.add(TARGET / '示例.2020.S01E01.mp4')
         self.open()
         self.press('跳过正片')

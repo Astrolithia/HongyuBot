@@ -37,7 +37,8 @@ class Session:
 
 
 class Organizer:
-    def __init__(self, jobs, owner, telegram):
+    def __init__(self, jobs, owner, telegram, library=None):
+        self.library = library
         self.jobs = jobs
         self.owner = owner
         self.telegram = telegram
@@ -261,6 +262,8 @@ class Organizer:
             text.append(f'{key}（{label}）→ ' + (str(dest if key == 'CDs' else dest / key) if dest else '保持原位'))
             rows.append([(f'{key} · 选择位置', 'browse', key, ROOT, 0), ('保持原位', 'pick', key, None)])
         if p.moves and not (p.conflicts and s.policy == 'ask'):
+            if self.library and any(a.group == '正片' for a in p.moves):
+                text.append('确认后将同步本次正片及字幕，并通知 Emby 扫描。')
             rows.append([(f'确认执行 · {len(p.moves)} 项', 'execute')])
         if not p.moves:
             text.append('本次未选择任何移动操作。')
@@ -314,4 +317,23 @@ class Organizer:
 
         total = apply(tree, s.plan, progress, lambda group, n: s.verified.append(f'{group} {n} 项'))
         destinations = '\n'.join(sorted({str(a.dst) for a in s.plan.moves}))
-        self.finish(s, f'✅ 115 整理完成 · 已核对 {total} 项\n{s.work.title}\n{destinations}\n尚未触发媒体库同步。')
+        summary = f'✅ 115 整理完成 · 已核对 {total} 项\n{s.work.title}\n{destinations}'
+        if not self.library or not any(a.group == '正片' for a in s.plan.moves):
+            reason = '未配置 OpenStrm 自动入库。' if not self.library else '本次无正片变动，不触发扫描。'
+            self.finish(s, summary + '\n' + reason)
+            return
+
+        def notify(status, url=None):
+            rows = [[{'text': '重新预览', 'callback_data': 'org:' + s.key}]]
+            if url:
+                rows.insert(0, [{'text': '▶ 在 Emby 中播放', 'url': url}])
+            self.telegram('editMessageText', {'chat_id': self.owner, 'message_id': s.message,
+                                               'text': summary + '\n\n' + status,
+                                               'reply_markup': {'inline_keyboard': rows}})
+
+        # Leave the organizer lock free during the potentially slow Emby scan.
+        try:
+            self.library.submit(s.plan, s.work, notify)
+        except Exception as exc:
+            log.warning('library queue: %s', type(exc).__name__)
+            self.finish(s, summary + '\n自动入库尚未开始，无需重复移动文件。')

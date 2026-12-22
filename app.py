@@ -35,6 +35,7 @@ from downloads import Downloads, btih
 from drive115 import Drive, Rejected
 from organizer_ui import Organizer
 from history_ui import History
+from library import Library
 from tmdb import credential_path
 
 TG_TOKEN = os.environ["TG_TOKEN"]
@@ -170,6 +171,14 @@ def emby(path: str, **params) -> dict:
     if status != 200:
         raise urllib.error.HTTPError(EMBY_API_URL, status, "Emby API", {}, None)
     return json.loads(body)
+
+
+def emby_post(path, payload):
+    status, _ = api_request(EMBY_API_URL + '/emby' + path, data=json.dumps(payload).encode(),
+                            headers={'X-Emby-Token': EMBY_API_KEY, 'Content-Type': 'application/json'},
+                            timeout=25, fresh=True)
+    if status not in (200, 202, 204):
+        raise RuntimeError('Emby scan rejected')
 
 
 def emby_image(item_id: str) -> bytes | None:
@@ -1097,7 +1106,8 @@ def main() -> None:
     os.makedirs(DATA_DIR, exist_ok=True)
     enable_sort = bool(drive and OWNER_ID and credential_path().is_file())
     downloads = Downloads(DATA_DIR, drive, telegram, organize=enable_sort)
-    organizer = Organizer(downloads, OWNER_ID, telegram) if enable_sort else None
+    library = Library.configured(api_request, emby, emby_post, item_url) if enable_sort else None
+    organizer = Organizer(downloads, OWNER_ID, telegram, library) if enable_sort else None
     history_ui = History(downloads, OWNER_ID, telegram, organizer) if OWNER_ID else None
     downloads.legacy(load_offline())
     state = load_state()

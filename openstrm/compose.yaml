@@ -1,0 +1,30 @@
+services:
+  hongyu-sync:
+    image: ${OPENSTRM_IMAGE:?Use the same OpenStrm v2.33.0 image}
+    user: ${SYNC_UID_GID:-1000:1000}
+    restart: unless-stopped
+    entrypoint: ["node", "/app/sync.mjs"]
+    command: []
+    healthcheck:
+      disable: true
+    environment:
+      NODE_ENV: production
+      PROJECT_ROOT: /app
+      SYNC_TOKEN: ${SYNC_TOKEN:?}
+      OPENLIST_URL: ${OPENLIST_URL:?}
+      OPENLIST_TOKEN: ${OPENLIST_TOKEN:?}
+    volumes:
+      - ./sync.mjs:/app/sync.mjs:ro
+      - ${OPENSTRM_CONFIG:?}:/source:ro
+      - ${ANIME_DIR:?}:/app/data/Anime
+      - ${FILM_DIR:?}:/app/data/Film
+    tmpfs:
+      - /tmp
+    networks: [media, ingress]
+networks:
+  media:
+    external: true
+    name: ${MEDIA_NETWORK:?}
+  ingress:
+    external: true
+    name: ${INGRESS_NETWORK:?}
