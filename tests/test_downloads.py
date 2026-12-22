@@ -25,9 +25,27 @@ class TestDownloads(unittest.TestCase):
         self.drive = Mock()
         self.drive.folder_id.return_value = '23'
         self.drive.tasks.return_value = []
+        self.drive.task_page.side_effect = lambda page: (self.drive.tasks(), 1)
         self.drive.submit.return_value = HASH
         self.tg = Mock(return_value={'message_id': 7})
         self.jobs = Downloads(self.directory, self.drive, self.tg)
+
+    def test_large_history_is_scanned_incrementally(self):
+        pages = []
+
+        def fetch(page):
+            pages.append(page)
+            return ([dict(info_hash=HASH, status=2)] if page == 3 else []), 76
+
+        self.drive.task_page.side_effect = fetch
+        self.drive.submit.side_effect = Rejected(10008)
+        self.jobs.submit(1, MAGNET, 'old')
+        self.assertEqual(pages, [1])
+        self.jobs.poll()
+        self.jobs.poll()
+        self.assertEqual(pages, [1, 1, 2, 1, 3])
+        self.drive.submit.assert_called_once()
+        self.assertIn('已完成', self.jobs.listing(1, True))
 
     def test_identity(self):
         for value in (MAGNET, HASH.upper(), MAGNET + '&dn=other', B32, 'magnet:?xt=urn:btih:' + B32):
@@ -246,6 +264,17 @@ class TestDrive(unittest.TestCase):
         self.assertEqual(http.call_args.args[0], API + 'offline/add_task_urls')
         self.assertEqual(http.call_args.kwargs['form'], {'wp_path_id': '77', 'urls': MAGNET})
         self.assertIn('4 / 8', self.client.usage())
+
+    @patch('drive115.urllib.request.urlopen')
+    def test_timeout_retry_only_for_reads(self, http):
+        response = io.BytesIO(b'{"code":0,"data":{"count":0}}')
+        response.status = 200
+        http.side_effect = [TimeoutError(), response, TimeoutError()]
+        self.assertEqual(self.client.task_page(1), ([], 1))
+        self.assertEqual(http.call_count, 2)
+        with self.assertRaises(TimeoutError):
+            self.client.submit(MAGNET, '123')
+        self.assertEqual(http.call_count, 3)
 
     @patch('drive115.urllib.request.urlopen')
     def test_http_contract(self, http):

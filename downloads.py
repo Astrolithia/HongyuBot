@@ -66,6 +66,7 @@ class Downloads:
         self.telegram = telegram
         self.lock = threading.Lock()
         self.wake = threading.Event()
+        self.history_page = 2
         self.run_sql('''CREATE TABLE IF NOT EXISTS jobs (
             key TEXT PRIMARY KEY, name TEXT NOT NULL, chat INTEGER NOT NULL,
             added REAL NOT NULL, state TEXT NOT NULL, progress REAL, detail TEXT DEFAULT '',
@@ -103,18 +104,28 @@ class Downloads:
         title = '最近下载' if history else '当前下载'
         return f'<b>{title} · {len(lines)}/{len(rows)}</b>\n\n' + '\n\n'.join(lines)
 
-    def _find(self, keys, aliases=None):
+    def _find(self, keys, aliases=None, *, scan_history=False):
         found = {}
         aliases = aliases or {}
-        for task in self.drive.tasks():
-            remote = btih(task.get('info_hash'))
-            key = aliases.get(remote, remote)
-            if key not in keys:
-                key = btih(task.get('url'))
-            if key in keys:
-                found[key] = task
-                if len(found) == len(keys):
-                    break
+
+        def collect(rows):
+            for task in rows:
+                remote = btih(task.get('info_hash'))
+                key = aliases.get(remote, remote)
+                if key not in keys:
+                    key = btih(task.get('url'))
+                if key in keys:
+                    found.setdefault(key, task)
+
+        # A new BTIH is usually absent. Don't scan years of history before submitting.
+        rows, pages = self.drive.task_page(1)
+        collect(rows)
+        if scan_history and len(found) < len(keys) and pages > 1:
+            # Keep checking the live page; search one older page per poll for missing jobs.
+            page = self.history_page if self.history_page <= pages else 2
+            older, _ = self.drive.task_page(page)
+            collect(older)
+            self.history_page = page + 1 if page < pages else 2
         return found
 
     def _record(self, key, task):
@@ -202,7 +213,7 @@ class Downloads:
             if not active:
                 return 30 if rows else None
             aliases = {r['remote_hash']: k for k, r in active.items() if r['remote_hash']}
-            found = self._find(active.keys(), aliases)
+            found = self._find(active.keys(), aliases, scan_history=True)
             youngest = float('inf')
             for key, row in active.items():
                 age = time.time() - row['added']

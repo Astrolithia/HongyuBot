@@ -40,12 +40,20 @@ def request(url, *, query=None, form=None, token=None):
         headers['Authorization'] = 'Bearer ' + token
     body = urllib.parse.urlencode(form).encode() if form is not None else None
     req = urllib.request.Request(url, data=body, headers=headers)
-    try:
-        response = urllib.request.urlopen(req, timeout=15)
-    except urllib.error.HTTPError as exc:
-        if exc.code >= 500:
-            raise
-        response = exc
+    # A transient connection timeout must never replay a submission or token rotation.
+    read = form is None and url.startswith(API)
+    for attempt in range(2):
+        try:
+            response = urllib.request.urlopen(req, timeout=6 if read else 15)
+            break
+        except urllib.error.HTTPError as exc:
+            if exc.code >= 500:
+                raise
+            response = exc
+            break
+        except (TimeoutError, urllib.error.URLError) as exc:
+            if attempt or not read or not isinstance(getattr(exc, 'reason', exc), TimeoutError):
+                raise
     with response:
         result = json.load(response)
         code = str(result.get('code', 0))
@@ -183,12 +191,16 @@ class Drive:
             raise ValueError('missing 115 task list')
         return data['tasks']
 
+    def task_page(self, page):
+        data = self.call('offline/get_task_list', query={'page': page})
+        return self._task_rows(data), int(data.get('page_count') or 1)
+
     def tasks(self):
         page = 1
         while True:
-            data = self.call('offline/get_task_list', query={'page': page})
-            yield from self._task_rows(data)
-            if page >= int(data.get('page_count') or 1):
+            rows, count = self.task_page(page)
+            yield from rows
+            if page >= count:
                 break
             page += 1
 
