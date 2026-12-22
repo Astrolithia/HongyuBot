@@ -5,7 +5,6 @@ import logging
 import secrets
 import threading
 
-from downloads import btih
 from organize import ROOT, SUBS, Plan, Review, Source, Tree, apply, build, job_file, locate, search_title
 from tmdb import TMDB, TMDBError, Work
 
@@ -44,12 +43,6 @@ class Organizer:
         self.telegram = telegram
         self.lock = threading.Lock()
         self.sessions = {}
-
-    def history(self):
-        rows = self.jobs.run_sql('SELECT key,name,state FROM jobs WHERE chat=? ORDER BY added DESC LIMIT 15',
-                                 (self.owner,))
-        return [[{'text': '整理 · ' + row['name'][:48], 'callback_data': 'org:' + row['key']}]
-                for row in rows if row['state'] == 'done' and btih(row['key'])]
 
     def send(self, text):
         return self.telegram('sendMessage', {'chat_id': self.owner, 'text': text})['message_id']

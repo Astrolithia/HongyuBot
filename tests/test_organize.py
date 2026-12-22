@@ -4,6 +4,7 @@ from pathlib import PurePosixPath as Path
 from unittest.mock import Mock, patch
 
 from downloads import Downloads
+from history_ui import History
 from organize import Review, Tree, apply, build, job_file, locate
 from organizer_ui import Organizer
 from tmdb import Work
@@ -105,7 +106,7 @@ class TestOrganize(unittest.TestCase):
     def test_notification_and_history_ownership(self):
         self.jobs._render(KEY)
         self.assertEqual(self.tg.call_args.args[1]['reply_markup']['inline_keyboard'][0][0]['callback_data'], 'org:' + KEY)
-        self.assertEqual(self.ui.history()[0][0]['callback_data'], 'org:' + KEY)
+        self.assertEqual(History(self.jobs, 1, self.tg, self.ui).buttons()[0][0]['callback_data'], 'org:' + KEY)
         with self.assertRaises(Review):
             job_file(self.jobs, 2, KEY)
         self.jobs.run_sql('UPDATE jobs SET file_id=NULL')

@@ -34,6 +34,7 @@ from html import escape
 from downloads import Downloads, btih
 from drive115 import Drive, Rejected
 from organizer_ui import Organizer
+from history_ui import History
 from tmdb import credential_path
 
 TG_TOKEN = os.environ["TG_TOKEN"]
@@ -48,6 +49,7 @@ OWNER_ID = int(os.environ.get("OWNER_ID", "0"))
 EMBY_USER = os.environ.get("EMBY_USER", "")
 downloads: Downloads
 organizer: Organizer | None = None
+history_ui: History | None = None
 # OpenList account limited to the 115 offline-download folder
 OPENLIST_URL = os.environ.get("OPENLIST_URL", "").rstrip("/")
 OPENLIST_CONNECT_IP = os.environ.get("OPENLIST_CONNECT_IP") or None
@@ -908,7 +910,10 @@ def on_update(u: dict) -> None:
         _FEEDBACK.submit(telegram, "answerCallbackQuery", {"callback_query_id": cq["id"]})
         chat_id = cq["message"]["chat"]["id"]
         action, _, arg = cq["data"].partition(":")
-        if action in ('org', 'sort'):
+        if action in ('remove', 'rm'):
+            if history_ui and chat_id == OWNER_ID == cq.get('from', {}).get('id'):
+                history_ui.click(cq['message']['message_id'], action, arg)
+        elif action in ('org', 'sort'):
             if organizer and chat_id == OWNER_ID == cq.get('from', {}).get('id'):
                 organizer.click(cq['message']['message_id'], action, arg)
         elif action == "rand":
@@ -948,7 +953,7 @@ def on_update(u: dict) -> None:
                 prefix = escape(str(exc)) + "，以下为上次状态。\n"
             except Exception:
                 prefix = "115 查询失败，以下为上次状态。\n"
-        buttons = organizer.history() if organizer and chat_id == OWNER_ID and cmd == '/history' else None
+        buttons = history_ui.buttons() if history_ui and chat_id == OWNER_ID and cmd == '/history' else None
         say(chat_id, prefix + downloads.listing(chat_id, history=cmd == "/history"), buttons)
     elif cmd == "/115":
         if not drive:
@@ -1088,11 +1093,12 @@ def poll(state: dict) -> None:
 
 
 def main() -> None:
-    global downloads, organizer
+    global downloads, organizer, history_ui
     os.makedirs(DATA_DIR, exist_ok=True)
     enable_sort = bool(drive and OWNER_ID and credential_path().is_file())
     downloads = Downloads(DATA_DIR, drive, telegram, organize=enable_sort)
     organizer = Organizer(downloads, OWNER_ID, telegram) if enable_sort else None
+    history_ui = History(downloads, OWNER_ID, telegram, organizer) if OWNER_ID else None
     downloads.legacy(load_offline())
     state = load_state()
     if state is None:
