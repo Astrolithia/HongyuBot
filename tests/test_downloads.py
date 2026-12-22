@@ -265,6 +265,23 @@ class TestDrive(unittest.TestCase):
         self.assertEqual(http.call_args.kwargs['form'], {'wp_path_id': '77', 'urls': MAGNET})
         self.assertIn('4 / 8', self.client.usage())
 
+    def test_bot_transport_reuses_session_without_replaying_writes(self):
+        transport = Mock(side_effect=[(200, b'{"data":{"count":0}}'),
+                                      (200, b'{"data":[{"state":false,"code":10008}]}'),
+                                      (503, b'')])
+        drive = Drive(self.client.path.parent, 'example', transport=transport)
+        self.assertEqual(drive.task_page(1), ([], 1))
+        self.assertTrue(transport.call_args.kwargs['retry'])
+        with self.assertRaisesRegex(Rejected, '10008'):
+            drive.submit(MAGNET, '77')
+        fields = transport.call_args.kwargs
+        self.assertFalse(fields['retry'])
+        self.assertEqual(fields['headers']['Content-Type'], 'application/x-www-form-urlencoded')
+        self.assertEqual(parse_qs(fields['data'].decode())['wp_path_id'], ['77'])
+        with self.assertRaises(OSError):
+            drive.submit(MAGNET, '77')
+        self.assertEqual(transport.call_count, 3)
+
     @patch('drive115.urllib.request.urlopen')
     def test_timeout_retry_only_for_reads(self, http):
         response = io.BytesIO(b'{"code":0,"data":{"count":0}}')

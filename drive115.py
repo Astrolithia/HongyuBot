@@ -32,16 +32,35 @@ class Rejected(Exception):
         super().__init__(reason)
 
 
-def request(url, *, query=None, form=None, token=None):
+def request(url, *, query=None, form=None, token=None, transport=None):
     if query:
         url += '?' + urllib.parse.urlencode(query)
     headers = {'User-Agent': 'HongyuBot/1.0'}
     if token:
         headers['Authorization'] = 'Bearer ' + token
     body = urllib.parse.urlencode(form).encode() if form is not None else None
-    req = urllib.request.Request(url, data=body, headers=headers)
-    # A transient connection timeout must never replay a submission or token rotation.
+    # Only API reads may be retried. The bot can reuse its HTTPS connections;
+    # the standalone authorization command does not need bot credentials.
     read = form is None and url.startswith(API)
+    if transport:
+        if body is not None:
+            headers['Content-Type'] = 'application/x-www-form-urlencoded'
+        status, raw = transport(url, data=body, headers=headers, timeout=6 if read else 15, retry=read)
+        if status >= 500:
+            raise OSError('115 service unavailable')
+        result = json.loads(raw)
+    else:
+        status, result = _standalone_request(url, body, headers, read)
+    code = str(result.get('code', 0))
+    if status >= 400 or code != '0' or result.get('state', True) in (False, '0'):
+        raise Rejected(code if code != '0' else status)
+    if 'data' not in result and not result.get('state'):
+        raise ValueError('missing 115 response data')
+    return result.get('data')
+
+
+def _standalone_request(url, body, headers, read):
+    req = urllib.request.Request(url, data=body, headers=headers)
     for attempt in range(2):
         try:
             response = urllib.request.urlopen(req, timeout=6 if read else 15)
@@ -55,17 +74,12 @@ def request(url, *, query=None, form=None, token=None):
             if attempt or not read or not isinstance(getattr(exc, 'reason', exc), TimeoutError):
                 raise
     with response:
-        result = json.load(response)
-        code = str(result.get('code', 0))
-        if response.status >= 400 or code != '0' or result.get('state', True) in (False, '0'):
-            raise Rejected(code if code != '0' else response.status)
-        if 'data' not in result and not result.get('state'):
-            raise ValueError('missing 115 response data')
-        return result.get('data')
+        return response.status, json.load(response)
 
 
 class Drive:
-    def __init__(self, directory, app_id, folder='/云下载'):
+    def __init__(self, directory, app_id, folder='/云下载', *, transport=None):
+        self.transport = transport
         self.path = Path(directory) / '115-token.json'
         self.app_id = app_id
         self.folder = folder
@@ -73,9 +87,9 @@ class Drive:
         self.cooldown = 0
 
     @classmethod
-    def from_env(cls):
+    def from_env(cls, *, transport=None):
         return cls(os.getenv('DATA_DIR', '/data'), os.getenv('DRIVE115_APP_ID', '').strip(),
-                   os.getenv('DRIVE115_DIR', '/云下载'))
+                   os.getenv('DRIVE115_DIR', '/云下载'), transport=transport)
 
     @property
     def configured(self):
@@ -146,6 +160,7 @@ class Drive:
             if tokens['app_id'] != self.app_id:
                 raise Rejected('auth')
             refreshed = False
+            params['transport'] = self.transport
             try:
                 if tokens['expires'] and tokens['expires'] <= time.time() + 60:
                     tokens = self._refresh(tokens)

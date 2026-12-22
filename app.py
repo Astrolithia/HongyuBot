@@ -44,9 +44,6 @@ POLL_SECONDS = int(os.environ.get("POLL_SECONDS", "300"))
 SETTLE_MINUTES = int(os.environ.get("SETTLE_MINUTES", "10"))
 OWNER_ID = int(os.environ.get("OWNER_ID", "0"))
 EMBY_USER = os.environ.get("EMBY_USER", "")
-drive = Drive.from_env()
-if not drive.configured:
-    drive = None
 downloads: Downloads
 # OpenList account limited to the 115 offline-download folder
 OPENLIST_URL = os.environ.get("OPENLIST_URL", "").rstrip("/")
@@ -155,6 +152,11 @@ def api_request(url, *, data=None, headers=None, timeout=8, route=None, retry=Fa
         finally:
             if c is not None:
                 c.close()
+
+
+drive = Drive.from_env(transport=api_request)
+if not drive.configured:
+    drive = None
 
 
 def emby(path: str, **params) -> dict:
